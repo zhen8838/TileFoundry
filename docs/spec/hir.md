@@ -694,7 +694,7 @@ second presentation of the result.
   MUST be rejected. Rmem shards MUST have an underlying `Layout` with stated,
   non-nested strides; composed underlying layouts MUST be rejected. Ownership
   MUST use `local_layout_and_offset` on the layout's factored domain. Both shapes
-  MUST be literal and have the same element count. Both address functions MUST be injective. Every result address MUST belong to the source address set. The check MUST use the complete colex address functions, including composed swizzles.
+  MUST be literal and have the same element count. Both address functions MUST be injective. Every result address MUST belong to the source address set. Both ends MUST have the same swizzle and offset, and `composition(left_inverse(source), result)` MUST exist.
   Type inference MUST reject violations and identify the failing end and rule.
   Broadcast or overlapping layouts MUST NOT be bitcast. The result-to-source
   coordinate relation MUST pair equal addresses, forming a bijection. Bitcast

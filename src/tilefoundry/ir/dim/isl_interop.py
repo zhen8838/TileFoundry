@@ -506,6 +506,13 @@ def shape_to_isl_set(shape: tuple, values: IslParamValues) -> "isl.set":
     that parameter itself. Parameters are named into *values* by identity, so one
     object is one parameter.
     """
+    if expr.is_literal_shape(shape):
+        box = isl.set.universe(isl.space.unit().add_unnamed_tuple(len(shape)))
+        for axis, extent in enumerate(shape):
+            box = box.set_dim_name(isl.dim_type.SET, axis, f"d{axis}")
+            box = box.lower_bound_si(isl.dim_type.SET, axis, 0)
+            box = box.upper_bound_si(isl.dim_type.SET, axis, extent - 1)
+        return box
     dims = [f"d{i}" for i in range(len(shape))]
     clash = set(values) & set(dims)
     if clash:
@@ -579,6 +586,7 @@ def layout_to_isl_map(
     from the innermost, is split into digits -- cutting axes outermost first,
     then the residual: a divided digit is that unit's ``MeshCoord``, a parameter
     named into *values*, and the rest is the local coord on that mode.
+    Digits are linear equalities, all but the outermost bounded, hence unique.
     """
     layers = [types.shard_layout_of(layout) or layout]
     if not isinstance(layers[0], (types.Layout, types.ShardLayout)):
@@ -604,14 +612,21 @@ def layout_to_isl_map(
             return isl.map(f"{{ [{domain}] -> [{modes}] : 1 = 0 }}")
     axes = int_tuple.mode_axes(int_tuple.compatible_profile(layers[0].shape, tuple(shape)))
     image = ["0"] * len(extents)
+    params: list[str] = []
+    guards: list[str] = []
+    local: list[str] = []
     for axis, coord in enumerate(coords):
         modes = [p for p, target in enumerate(axes)
                      if target == axis and expr.static_dim_value(extents[p]) != 1]
-        inner = 1
+        if len(modes) == 1:
+            image[modes[0]] = coord
+            continue
+        inner, digits = 1, []
         for mode in reversed(modes):
-            term = coord if inner == 1 else f"floor({coord}/{inner})"
+            image[mode] = f"o{mode}"
+            digits.append(f"{inner} * o{mode}")
             if mode == modes[0]:
-                image[mode] = term
+                guards.append(f"{coord} = {' + '.join(digits)}")
                 break
             extent = expr.static_dim_value(extents[mode])
             if extent is None:
@@ -619,7 +634,7 @@ def layout_to_isl_map(
                     f"layout mode {mode} has extent {extents[mode]!r}; "
                     "dividing a coordinate by it is not affine"
                 )
-            image[mode] = f"({term}) mod {extent}"
+            guards.append(f"0 <= o{mode} < {extent}")
             inner *= extent
     cutting: dict[int, list[tuple[types.ShardLayout, int, bool]]] = {}
     for layer in reversed(layers):
@@ -635,8 +650,6 @@ def layout_to_isl_map(
                     f"{layer!r} splits a layout mode or mesh axis it does not have"
                 )
             cutting.setdefault(attr.axis, []).append((layer, mesh_axis, mesh_axis in cuts))
-    params: list[str] = []
-    guards: list[str] = []
     for mode, cuts in cutting.items():
         if not any(cut for *_, cut in cuts):
             continue
@@ -653,30 +666,42 @@ def layout_to_isl_map(
                 f"extents {tuple(parts)}"
             )
         residual = whole // math.prod(parts)
-        coordinate = image[mode]
+        value = image[mode]
+        if value.startswith("o"):
+            local.append(value)
         stride = whole
-        kept: list[tuple[str, int]] = []
+        terms, held, scales = [], [], []
         for order, ((layer, mesh_axis, cut), part) in enumerate(zip(cuts, parts)):
             stride //= part
-            digit = f"floor(({coordinate})/{stride})"
-            if order:
-                digit = f"({digit}) mod {part}"
             if cut:
                 name = mesh_coordinate(layer.mesh, mesh_axis, values)
                 if name not in params:
                     params.append(name)
                     guards.append(f"0 <= {name} < {part}")
-                guards.append(f"{digit} = {name}")
             else:
-                kept.append((digit, part))
-        terms = [f"({coordinate}) mod {residual}"] if residual != 1 else []
+                name = f"x{mode}_{order}"
+                local.append(name)
+                held.append((name, part))
+                if order:
+                    guards.append(f"0 <= {name} < {part}")
+            terms.append(f"{stride} * {name}")
+        if residual != 1:
+            local.append(f"r{mode}")
+            guards.append(f"0 <= r{mode} < {residual}")
+            terms.append(f"r{mode}")
+        guards.append(f"{value} = {' + '.join(terms)}")
         scale = residual
-        for digit, part in reversed(kept):
-            terms.append(digit if scale == 1 else f"{scale} * ({digit})")
+        for name, part in reversed(held):
+            scales.append(f"{scale} * {name}")
             scale *= part
-        image[mode] = " + ".join(reversed(terms)) or "0"
+        image[mode] = " + ".join([*reversed(scales), *([f"r{mode}"] if residual != 1 else [])]) or "0"
+        if image[mode] in local:
+            local.remove(image[mode])
     prefix = f"[{', '.join(params)}] -> " if params else ""
-    where = f" : {' and '.join(guards)}" if guards else ""
+    where = " and ".join(guards)
+    if local:
+        where = f"exists ({', '.join(local)} : {where})"
+    where = f" : {where}" if where else ""
     return isl.map(f"{prefix}{{ [{domain}] -> [{', '.join(image)}]{where} }}")
 
 

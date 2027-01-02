@@ -108,11 +108,19 @@ class TypeInferVisitor(core.StmtExprVisitor[types.Type]):
         return self.visit_expr(node, ctx)
 
     def visit_expr(self, node, ctx: TypeInferContext) -> types.Type:
+        """Infer *node* once per context.
+
+        A Var's ``memo`` entry is also seeded by whatever binds it, so a hit on it
+        is still normalized, checked and written back; every other entry is what
+        this walk stored.
+        """
         if not isinstance(node, expr.Expr):
             if ctx.bound_vars is None and isinstance(node, core.Stmt):
                 raise expr.IRError(f"expected an Expr, got Stmt node {type(node).__name__}")
             ctx.error(ctx.owner, f"non-IR node {type(node).__name__}")
         hit = ctx.memo.get(id(node))
+        if hit is not None and not isinstance(node, expr.Var):
+            return hit[1]
         if hit is None:
             inner = ctx.enter_call(node) if isinstance(node, expr.Call) else ctx
             name = type(node).__name__
@@ -128,8 +136,7 @@ class TypeInferVisitor(core.StmtExprVisitor[types.Type]):
         results = result if isinstance(result, TypeInferResults) else TypeInferResults(result)
         held = dim.canonicalize_dims(results.type)
         if (
-            hit is None
-            and isinstance(node, expr.Call)
+            isinstance(node, expr.Call)
             and not isinstance(node.target, core.FunctionRef)
             and getattr(node.target, "result_rule", None) != "stated"
         ):

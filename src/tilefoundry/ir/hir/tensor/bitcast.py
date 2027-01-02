@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from functools import cache
-from math import prod
+from math import lcm, prod
 
 import isl
 
-from tilefoundry import core, utils
+from tilefoundry import core
 from tilefoundry.interfaces import access, autodiff, cost, evaluator, typeinfer
-from tilefoundry.ir import expr, pattern, types
+from tilefoundry.ir import dim, expr, pattern, types
 from tilefoundry.ir import utils as ir_utils
-from tilefoundry.ir.types import int_tuple
+from tilefoundry.ir.types import int_tuple, layout_algebra
 
 
 @expr.register_op(name="bitcast", dialect='tf', category='tensor')
@@ -25,83 +24,6 @@ class Bitcast(expr.Op):
     layout = expr.ParamDef(kind="attribute", annotation=types.LayoutBase)
 
 
-def address_points(layout, count: int, logical_shape: tuple):
-    """Yield logical index, physical unit ids, full address, and local address.
-
-    Both byte reinterpretation and storage aliasing read the same factored
-    shard domain; their reducers decide whether repeated locations are legal.
-    Varying axes use a representative copy at coordinate zero; every copy uses
-    the same mapping within its own registers.
-    """
-    shard = types.shard_layout_of(layout)
-    base = shard.layout if shard is not None else layout
-    whole = {}
-    flat = types.flatten(base)
-    grouped = types.unflatten(types.Layout(flat.shape, types.compact_row_major(flat.shape)),
-                        int_tuple.compatible_profile(base.shape, logical_shape))
-    logical_steps = types.compact_col_major(logical_shape)
-    for coordinate in range(count):
-        logical = types.idx2crd(coordinate, logical_shape, logical_steps)
-        address = base(types.crd2idx(logical, grouped.shape, grouped.strides))
-        if shard is None:
-            yield coordinate, (), address, address
-        else:
-            whole[address] = coordinate
-    if shard is None:
-        return
-    shift = layout.offset if isinstance(layout, types.ComposedLayout) else 0
-    layout = shard
-    if len(whole) != count:
-        raise ValueError(f"rmem layout address function is not injective: {layout!r}")
-    for placement in types.Placement.from_mesh(layout.mesh):
-        ids = placement.unit_ids(layout.mesh.topologies)
-        coordinates = placement.coords(layout.mesh)
-        if any(
-            isinstance(attr, types.Varying) and coord != 0
-            for attr, coord in zip(layout.attrs, coordinates, strict=True)
-        ):
-            continue
-        if any(isinstance(attr, types.Varying) for attr in layout.attrs):
-            unit = tuple(
-                (axis, coord)
-                for axis, (attr, coord) in enumerate(zip(layout.attrs, coordinates, strict=True))
-                if not isinstance(attr, types.Varying)
-            )
-        else:
-            unit = tuple(
-                sorted(
-                    (topology.name, unit_id)
-                    for topology, unit_id in zip(layout.mesh.topologies, ids, strict=True)
-                )
-            )
-        local, offset = types.local_layout_and_offset(
-            layout, tuple(layout.layout.shape), coordinates
-        )
-        for coord in range(prod(local.shape)):
-            held = local(coord)
-            logical = whole.get(offset + held)
-            if logical is None:
-                raise ValueError(
-                    f"local shard addresses extend outside the rmem layout: {layout!r}"
-                )
-            yield logical, unit, shift + offset + held, shift + held
-
-
-def address_table(layout, count: int, logical_shape: tuple):
-    """Require one unique address per element within each Varying copy."""
-    if not isinstance(layout, types.ShardLayout):
-        return tuple(point[2] for point in address_points(layout, count, logical_shape))
-    layout = ir_utils.filter_topologies(layout)
-    addresses = [None] * count
-    for logical, unit, full, held in address_points(layout, count, logical_shape):
-        if addresses[logical] is not None:
-            raise ValueError(f"local shards overlap in rmem layout: {layout!r}")
-        addresses[logical] = (unit, held)
-    if any(address is None for address in addresses):
-        raise ValueError(f"local shards do not cover the rmem layout: {layout!r}")
-    return tuple(addresses)
-
-
 def per_copy(source, result):
     """Both ends' address layouts and the source shard when each copy is re-laid out alone."""
     held, stated = types.shard_layout_of(source), types.shard_layout_of(result)
@@ -112,34 +34,98 @@ def per_copy(source, result):
     return ir_utils.address_layout(source), ir_utils.address_layout(result), held
 
 
-@cache
-def address_mapping(
-    source, result, count: int, source_shape: tuple, result_shape: tuple
-) -> tuple[int, ...]:
-    """Result colex coordinates mapped bijectively within the same units' copies."""
+def address_span(layout, end: str) -> int:
+    """The reach of one end's strides; each coordinate must have its own address."""
+    shard = types.shard_layout_of(layout)
+    flat = types.flatten(types.plain_layout(layout if shard is None else shard.layout))
+    reach = 1
+    for step, extent in sorted((abs(s), e) for e, s in zip(flat.shape, flat.strides, strict=True) if e != 1):
+        if step < reach:
+            raise ValueError(f"{end} layout address function is not injective")
+        reach = step * extent
+    return reach
+
+
+def unit_addresses(layout, shape: tuple, span: int) -> types.Layout:
+    """Each element's address in a *shape* value, with the units *span* apart end to end."""
+    shard = types.shard_layout_of(layout)
+    flat = types.flatten(types.plain_layout(layout if shard is None else shard.layout))
+    modes = []
+    for mode, (extent, stride) in enumerate(zip(flat.shape, flat.strides, strict=True)):
+        for axis, attr in enumerate(() if shard is None else shard.attrs):
+            if isinstance(attr, types.Split) and attr.axis == mode:
+                modes.append((shard.mesh.shape[axis], span * prod(shard.mesh.shape[axis + 1 :])))
+                extent //= shard.mesh.shape[axis]
+        modes.append((extent, stride))
+    flat = types.Layout(*map(tuple, zip(*modes)))
+    return types.unflatten(flat, int_tuple.compatible_profile(flat.shape, shape))
+
+
+def source_index(source, result, source_shape: tuple, result_shape: tuple) -> types.Layout:
+    """``source⁻¹ ∘ result``: result coords to the row-major source element at that address."""
     source, result, _ = per_copy(source, result)
     shards = tuple(types.shard_layout_of(layout) for layout in (source, result))
-    varying = tuple(
-        tuple(axis for axis, attr in enumerate(shard.attrs) if isinstance(attr, types.Varying))
-        if shard is not None
-        else ()
-        for shard in shards
+    if None not in shards:
+        varying = tuple(
+            tuple(axis for axis, attr in enumerate(shard.attrs) if isinstance(attr, types.Varying))
+            for shard in shards
+        )
+        if varying[0] != varying[1]:
+            raise ValueError("source and result Varying axes must match")
+        source, result = map(ir_utils.filter_topologies, shards)
+    wrappers = tuple(
+        (end.inner, end.offset) if isinstance(end, types.ComposedLayout) else (None, 0)
+        for end in (source, result)
     )
-    if varying[0] != varying[1]:
-        raise ValueError("source and result Varying axes must match")
-    if varying[0] and shards[0].mesh != shards[1].mesh:
-        raise ValueError("source and result Varying copies must use the same mesh")
-    source_at = {
-        address: coord for coord, address in enumerate(address_table(source, count, source_shape))
-    }
-    if len(source_at) != count:
-        raise ValueError("source layout address function is not injective")
-    result_at = address_table(result, count, result_shape)
-    if len(set(result_at)) != count:
-        raise ValueError("result layout address function is not injective")
-    if not set(result_at).issubset(source_at):
+    if wrappers[0] != wrappers[1]:
+        raise ValueError("source and result must have the same swizzle and offset")
+    if prod(source_shape) <= 1:
+        return types.Layout(tuple(result_shape), (0,) * len(result_shape))
+    span = lcm(address_span(source, "source"), address_span(result, "result"))
+    source = unit_addresses(source, source_shape, span)
+    result = unit_addresses(result, result_shape, span)
+    lowest = tuple(
+        sum(min(stride, 0) * (extent - 1) for extent, stride in zip(flat.shape, flat.strides, strict=True))
+        for flat in map(types.flatten, (source, result))
+    )
+    if lowest[0] != lowest[1]:
         raise ValueError("result layout addresses extend outside the source address set")
-    return tuple(source_at[address] for address in result_at)
+    index = layout_algebra.composition(layout_algebra.left_inverse(source), result)
+    reached = 1
+    flat = types.flatten(index)
+    for stride, extent in sorted(zip(flat.strides, flat.shape, strict=True)):
+        if extent != 1 and stride != reached:
+            raise ValueError("the layouts do not pair each result address with one source address")
+        reached *= extent
+    if reached != prod(source_shape):
+        raise ValueError("result layout addresses extend outside the source address set")
+    modes = zip(*map(types.flatten_to_tuple, (result.shape, result.strides)), strict=True)
+    for extent, stride in modes:
+        mode = types.Layout((extent,), (stride,))
+        inner = layout_algebra.composition(layout_algebra.left_inverse(source), mode)
+        back = layout_algebra.coalesce(layout_algebra.composition(source, inner))
+        if extent != 1 and back != layout_algebra.coalesce(mode):
+            raise ValueError("result layout addresses extend outside the source address set")
+    return types.normalize_layout(index)
+
+
+def address_relation(source, result, source_shape: tuple, result_shape: tuple) -> "isl.map":
+    """Each result coordinate to the source coordinate at the same address and unit."""
+    index = types.flatten(source_index(source, result, source_shape, result_shape))
+    if not prod(source_shape):
+        domain = ", ".join(f"d{axis}" for axis in range(len(result_shape)))
+        image = ", ".join(f"s{axis}" for axis in range(len(source_shape)))
+        return isl.map(f"{{ [{domain}] -> [{image}] : false }}")
+    digits = dim.layout_to_isl_map(result_shape, index, {}, divided=lambda _: ())
+    terms = " + ".join(f"{step} * p{axis}" for axis, step in enumerate(index.strides)) or "0"
+    image, inner = [], prod(source_shape)
+    for extent in source_shape:
+        inner //= max(extent, 1)
+        image.append(f"floor(i/{inner}) mod {extent}")
+    modes = ", ".join(f"p{axis}" for axis in range(len(index.shape)))
+    return digits.intersect_domain(dim.shape_to_isl_set(tuple(result_shape), {})).apply_range(
+        isl.map(f"{{ [{modes}] -> [i] : i = {terms} }}")
+    ).apply_range(isl.map(f"{{ [i] -> [{', '.join(image)}] }}"))
 
 
 def restates_attrs(source: types.TensorType, layout) -> bool:
@@ -251,7 +237,7 @@ def _(call: expr.Call, ctx) -> types.TensorType:
     if prod(shape) != count:
         ctx.error(call, f"element count differs: source {count}, result {prod(shape)}")
     try:
-        address_mapping(source.layout, stated_layout, count, source.shape, shape)
+        source_index(source.layout, stated_layout, source.shape, shape)
     except ValueError as error:
         ctx.error(call, str(error))
     return result
@@ -260,100 +246,6 @@ def _(call: expr.Call, ctx) -> types.TensorType:
 @access.register_alias(Bitcast)
 def buffer_alias(call: expr.Call, owners: "StorageOwners") -> int:
     return 0
-
-
-def quasi_affine_equations(coordinates: tuple, result_shape: tuple) -> list[str] | None:
-    """Compress a binary-digit sum only after proving every mapped coordinate."""
-    if not coordinates or any(extent <= 0 or extent & (extent - 1) for extent in result_shape):
-        return None
-    origin = coordinates[0]
-    terms = []
-    stride = 1
-    for axis, extent in enumerate(result_shape):
-        for bit in range(extent.bit_length() - 1):
-            power = 1 << bit
-            step = tuple(
-                value - base
-                for value, base in zip(coordinates[stride * power], origin, strict=True)
-            )
-            terms.append((axis, power, step))
-        stride *= extent
-    if not all(
-        source
-        == tuple(
-            base + sum(step[axis] * ((digits[index] // power) % 2) for index, power, step in terms)
-            for axis, base in enumerate(origin)
-        )
-        for coord, source in enumerate(coordinates)
-        for digits in (types.idx2crd(coord, result_shape, types.compact_col_major(result_shape)),)
-    ):
-        return None
-    return [
-        f"s{axis} = {base}"
-        + "".join(
-            f" + {step[axis]} * (floor(d{index}/{power}) % 2)"
-            for index, power, step in terms
-            if step[axis]
-        )
-        for axis, base in enumerate(origin)
-    ]
-
-
-@cache
-def address_relation(source_layout, result_layout, source_shape: tuple, result_shape: tuple):
-    pairs = address_mapping(
-        source_layout, result_layout, prod(result_shape), source_shape, result_shape
-    )
-    domain = ", ".join(f"d{axis}" for axis in range(len(result_shape)))
-    image = ", ".join(f"s{axis}" for axis in range(len(source_shape)))
-    coordinates = tuple(types.idx2crd(coord, source_shape, types.compact_col_major(source_shape)) for coord in pairs)
-    if coordinates:
-        origin = coordinates[0]
-        steps = []
-        stride = 1
-        for extent in result_shape:
-            steps.append(
-                tuple(value - base for value, base in zip(coordinates[stride], origin, strict=True))
-                if extent > 1
-                else (0,) * len(source_shape)
-            )
-            stride *= extent
-        if all(
-            source
-            == tuple(
-                base + sum(step[axis] * digit for step, digit in zip(steps, digits, strict=True))
-                for axis, base in enumerate(origin)
-            )
-            for coord, source in enumerate(coordinates)
-            for digits in (types.idx2crd(coord, result_shape, types.compact_col_major(result_shape)),)
-        ):
-            equations = [
-                f"s{axis} = {base}"
-                + "".join(
-                    f" + {step[axis]} * d{index}" for index, step in enumerate(steps) if step[axis]
-                )
-                for axis, base in enumerate(origin)
-            ]
-            return isl.map(
-                f"{{ [{domain}] -> [{image}] : " + (" and ".join(equations) or "true") + " }"
-            )
-    equations = quasi_affine_equations(coordinates, result_shape)
-    if equations is not None:
-        return isl.map(
-            f"{{ [{domain}] -> [{image}] : " + (" and ".join(equations) or "true") + " }"
-        )
-    points = []
-    for coord, source_coord in enumerate(pairs):
-        constraints = [
-            *(f"d{axis} = {value}" for axis, value in enumerate(types.idx2crd(coord, result_shape, types.compact_col_major(result_shape)))),
-            *(
-                f"s{axis} = {value}"
-                for axis, value in enumerate(types.idx2crd(source_coord, source_shape, types.compact_col_major(source_shape)))
-            ),
-        ]
-        points.append(f"[{domain}] -> [{image}] : " + (" and ".join(constraints) or "true"))
-    relation = isl.map("{ " + "; ".join(points or [f"[{domain}] -> [{image}] : false"]) + " }")
-    return relation.coalesce()
 
 
 @access.register_relation(Bitcast)
@@ -386,19 +278,9 @@ def eval_bitcast(ctx):
 
 def bitcast(data, source, result):
     """*data* of type *source* read through the layout of *result*."""
-    pairs = address_mapping(source.layout, result.layout, prod(result.shape), source.shape, result.shape)
-    indices = [0] * len(pairs)
-    for coord, source_coord in enumerate(pairs):
-        result_index = source_index = 0
-        for digit, extent in zip(types.idx2crd(coord, result.shape, types.compact_col_major(result.shape)), result.shape, strict=True):
-            result_index = result_index * extent + digit
-        for digit, extent in zip(
-            types.idx2crd(source_coord, source.shape, types.compact_col_major(source.shape)), source.shape, strict=True
-        ):
-            source_index = source_index * extent + digit
-        indices[result_index] = source_index
-    index = utils.torch.tensor(indices, dtype=utils.torch.int64, device=data.device)
-    return data.reshape(-1).index_select(0, index).reshape(result.shape)
+    index = types.flatten(source_index(source.layout, result.layout, source.shape, result.shape))
+    flat = data.contiguous().view(-1)
+    return flat.as_strided(index.shape, index.strides).reshape(result.shape).clone()
 
 
 @cost.register(Bitcast)
@@ -423,4 +305,4 @@ def _(call: expr.Call, cotangent: expr.Expr, ctx: autodiff.Context) -> tuple:
     return (ctx.call("reshard", cotangent, layout=types.normalize_layout(wanted), storage=source.storage),)
 
 
-__all__ = ["Bitcast", "address_mapping", "address_relation", "eval_bitcast"]
+__all__ = ["Bitcast", "address_relation", "eval_bitcast"]

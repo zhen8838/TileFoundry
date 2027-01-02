@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .arange import Arange
 from .argmax import ArgMax
-from .bitcast import Bitcast, address_mapping, address_relation, eval_bitcast
+from .bitcast import Bitcast, address_relation, eval_bitcast
 from .cache_update import CacheUpdate
 from .cast import Cast, cast_type
 from .concat import Concat

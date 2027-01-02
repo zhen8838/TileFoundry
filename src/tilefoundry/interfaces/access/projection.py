@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 import isl
 
@@ -68,9 +69,13 @@ def projected(
         *zip(fields, logical_fields, strict=True),
     )
     where = tuple(boundary(index, ninputs) for index in range(len(relations)))
+    held_to_value = tuple(
+        replace(access, relation=within_coords(access.relation, logical))
+        for access, (_, logical) in zip(relations, views, strict=True)
+    )
     placed = tuple(
         place_boundary(access, *view, label, call, layout_map, bindings)
-        for access, view, label in zip(relations, views, where, strict=True)
+        for access, view, label in zip(held_to_value, views, where, strict=True)
     )
     carried = tuple(
         address(relation, bindings, label, call, may_access=access.may_access)
@@ -88,29 +93,11 @@ def projected(
         )
     ):
         return carried
-    answered = tuple(
-        answered_domain(access, view[1]) for access, view in zip(relations, views, strict=True)
-    )
+    answered = tuple(access.relation.domain() for access in held_to_value)
     share = own_iterations(relations, placed, answered, ninputs)
     if share is None:
         return carried
     return tuple(hold_to_share(access, share, bindings) for access in carried)
-
-
-def answered_domain(access: Relation, logical) -> "isl.set":
-    """Where a boundary answers about coordinates the value actually has.
-
-    A relation may be written to reach past its value -- a window shifted back
-    to where it came from does -- and outside that it is saying nothing rather
-    than saying this unit does not iterate there.
-    """
-    relation = access.relation
-    if not isinstance(logical, types.TensorType) or not expr.is_literal_shape(logical.shape):
-        return relation.domain()
-    box = dim.shape_to_isl_set(tuple(logical.shape), {})
-    if box.tuple_dim() != relation.range().tuple_dim():
-        return relation.domain()
-    return relation.intersect_range(box).domain()
 
 
 def own_iterations(
@@ -274,15 +261,16 @@ def place_boundary(
         )
     placed_at = layout_map(logical)
     if placed_at is None:
-        return within_coords(relation, local)
-    relation = relation.intersect_range(dim.shape_to_isl_set(tuple(logical.shape), bindings))
+        return relation if local is logical else within_coords(relation, local)
+    if not expr.is_literal_shape(logical.shape):
+        relation = relation.intersect_range(dim.shape_to_isl_set(tuple(logical.shape), bindings))
     if placed_at.dim(isl.dim_type.OUT) != len(local.shape):
         raise ValueError(
             f"{type(call.target).__name__} places {where} at "
             f"{placed_at.dim(isl.dim_type.OUT)} layout modes, and one unit holds "
             f"{len(local.shape)}"
         )
-    return within_coords(relation.apply_range(placed_at), local)
+    return relation.apply_range(placed_at)
 
 
 def within_coords(relation: "isl.map", local) -> "isl.map":

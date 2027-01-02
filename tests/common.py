@@ -327,7 +327,7 @@ def _mapped(declared, part, handles):
 
 def _on_cards(module, inputs, build):
     """Run the entry on every card, each on its parts, and copy what it wrote back into them."""
-    entry = build()
+    entry = build(module)
     entry.load(runtime.DictResource({}), placement=runtime.placement_from_env())
     params = module.entry_function().params
     handles = []
@@ -350,7 +350,7 @@ def _on_cards(module, inputs, build):
 def _compiled_candidate(module, inputs, build):
     if "LOCAL_RANK" in os.environ:
         return _on_cards(module, inputs, build)
-    compiled = build()
+    compiled = build(module)
     trailing = tuple(
         _poisoned(tuple(param.type.shape), evaluator.to_torch_dtype(param.type.dtype), "cuda")
         for param in compiled.type.params[len(inputs):]
@@ -461,10 +461,9 @@ def execute(
     entry = module.entry_function()
     if dims is None and isinstance(entry, core.PrimFunction):
         sizes = dim.vars_by_name(tuple(param.type for param in entry.params), strides=False)
-    build = functools.partial(_compile, module)
+    build = functools.cache(_compile) if sizes else _compile
     chosen = (dims,)
     if sizes:
-        build = functools.cache(build)
         chosen = tuple(
             {name: pick(var) for name, var in sizes.items()}
             for pick in (lambda var: var.lo, lambda var: (var.lo + var.hi) // 2, lambda var: var.hi)
